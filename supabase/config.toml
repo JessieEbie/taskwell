@@ -1,0 +1,4 @@
+# Sign-in for this function starts with an unauthenticated request, which the
+# gateway would reject. The function checks every token itself.
+[functions.taskwell-mcp]
+verify_jwt = false
