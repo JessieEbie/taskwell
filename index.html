@@ -828,6 +828,8 @@
     .sb-help { flex: 1 1 250px; min-width: 0; padding-top: 2px; }
     .sb-help .stab-hint { margin: 0 0 6px; }
     .sb-help .stab-hint:last-child { margin-bottom: 0; }
+    .sb-help .connect-steps { margin: 0 0 10px; padding-left: 20px; }
+    .connect-steps li { margin-bottom: 4px; }
     .sb-help a { color: var(--accent-dark); }
     .palette-ctx-row { margin-bottom: 20px; }
     .palette-ctx-label { font-size: 22px; font-weight: 700; font-family: 'Helvetica Neue', sans-serif; text-transform: uppercase;
@@ -1733,6 +1735,30 @@
           </div>
           <div class="sb-help">
             <p class="stab-hint">Choose whether checking a task off leaves it struck-through until you tap "Clear completed", or removes it immediately.</p>
+          </div>
+        </div>
+      </div>
+      <div class="settings-block has-help" id="connectHelpBlock">
+        <div class="sb-row">
+          <div class="sb-main">
+            <div class="settings-block-title">Connect to Claude</div>
+            <p class="stab-hint" style="margin:0 0 10px">Let Claude, or an assistant that uses your Claude connectors such as Duet, work with your tasks.</p>
+            <label class="modal-label" for="connectorAddress">Connector address</label>
+            <input class="modal-input" id="connectorAddress" readonly onclick="this.select()" />
+            <button class="btn btn-sm" style="min-height:44px;margin-top:8px" onclick="copyConnectorAddress()">Copy address</button>
+            <p class="stab-hint" id="connectorSelfHost" style="margin:10px 0 0" hidden>You run your own Taskwell backend, so <a href="https://github.com/JessieEbie/taskwell/blob/main/CONNECTOR_SETUP.md" target="_blank" rel="noopener">set up the connector there first →</a></p>
+          </div>
+          <div class="sb-help">
+            <p class="stab-hint"><b>To turn it on:</b></p>
+            <ol class="stab-hint connect-steps">
+              <li>Tap <i>Copy address</i>.</li>
+              <li>Open <a href="https://claude.ai/settings/connectors" target="_blank" rel="noopener">Claude’s connector settings →</a> and choose <i>Add custom connector</i>.</li>
+              <li>Name it <i>Taskwell</i>, paste the address, and add it.</li>
+              <li>Click <i>Connect</i>, sign in to Taskwell if asked, and choose <i>Allow access</i>.</li>
+            </ol>
+            <p class="stab-hint"><b>To turn it off:</b> open <a href="https://claude.ai/settings/connectors" target="_blank" rel="noopener">Claude’s connector settings →</a>, find <i>Taskwell</i>, and disconnect or remove it. Your tasks stay as they are. If you connect again later, Taskwell may not ask for your approval a second time.</p>
+            <p class="stab-hint"><b>What it can do:</b> see your lists and tasks, and add, edit, move, and complete tasks. It can’t delete tasks, change your lists, or see your Notes, settings, or calendar sign-ins.</p>
+            <p class="stab-hint"><b>Calendar reminders:</b> it can’t move a task’s Google Calendar reminder. If it changes a task that has one, update that task’s date or time here too.</p>
           </div>
         </div>
       </div>
@@ -5866,7 +5892,7 @@ function switchSettingsTab(tab) {
     if (secondCalInput) secondCalInput.value = secondCalId;
     renderSecondCalContextControl();
   }
-  if (tab === 'account') renderAccountTab();
+  if (tab === 'account') { renderAccountTab(); renderConnectorHelp(); }
   if (tab === 'about') renderAboutTab();
 }
 
@@ -5896,6 +5922,23 @@ async function copyBugEmail() {
     showToast('Email address copied — ' + BUG_EMAIL);
   } catch {
     showToast('Email me at ' + BUG_EMAIL);
+  }
+}
+
+// The connector lives in whichever backend this browser is using.
+function renderConnectorHelp() {
+  document.getElementById('connectorAddress').value = `${SB_URL}/functions/v1/taskwell-mcp`;
+  document.getElementById('connectorSelfHost').hidden = !isCustomBackend;
+}
+async function copyConnectorAddress() {
+  const field = document.getElementById('connectorAddress');
+  try {
+    await navigator.clipboard.writeText(field.value);
+    showToast('Address copied');
+  } catch {
+    // Copying can be blocked; leave it selected so it can be copied by hand.
+    field.focus(); field.select();
+    showToast('Press and hold, or press Cmd/Ctrl + C, to copy the address');
   }
 }
 
