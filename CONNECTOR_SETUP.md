@@ -12,6 +12,8 @@ The result lists every table with a `connector_limits` count. Expect 3 for `list
 
 If the project also runs the Scheduling poll app, run [`supabase/connector-scheduling-poll.sql`](supabase/connector-scheduling-poll.sql) next. It keeps connectors out of that app, then tests every limit. Expect `All connector limits are working`. The poll’s own tables still show 0 above, which is fine: they were already closed to direct access.
 
+If your backend was set up before December 10, 2026, also run [`supabase/rollover.sql`](supabase/rollover.sql). The connector needs the column it adds.
+
 ## 2. Publish the connector and the app
 
 From the project folder:

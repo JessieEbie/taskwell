@@ -212,6 +212,9 @@
     .due-badge { font-size: 10px; font-family: 'Helvetica Neue', sans-serif; padding: 2px 7px; border-radius: 10px; flex-shrink: 0; }
     .due-badge.overdue { background: var(--attn-pale); color: var(--attn-dark);
                          box-shadow: inset 0 0 0 1px var(--attn); font-weight: 600; }
+    /* Longer than the other badges, so it wraps rather than push the row's
+       buttons off a phone screen. */
+    .due-badge.rolled { flex-shrink: 1; text-align: center; }
     .due-badge.today { background: var(--accent-pale); color: var(--ink); }
     .due-badge.soon { background: var(--cream-dark); color: var(--ink-soft); }
     .task-edit { background: none; border: none; color: var(--ink-faint); font-size: 14px; cursor: pointer; padding: 0 2px; flex-shrink: 0; line-height: 1; }
@@ -1976,6 +1979,7 @@
     <input class="modal-input" id="editTaskTitle" onkeydown="if(event.key==='Enter') confirmEditTask()" />
     <label class="modal-label">Due date</label>
     <input class="modal-input" id="editTaskDate" placeholder="MM/DD/YY" maxlength="8" inputmode="numeric" />
+    <p class="stab-hint" id="editTaskOriginal" style="margin:4px 0 8px" hidden></p>
     <label class="modal-label">Time (optional — blocks off the calendar)</label>
     <div class="modal-row" style="justify-content:flex-start;gap:8px">
       <input class="modal-input" type="time" id="editTaskStart" style="flex:1" />
@@ -2193,7 +2197,7 @@
 // Bump this with every deploy — also drives the footer text and the
 // "what's new" banner (shown once to returning users after it changes).
 const APP_VERSION = '2026-12-10';
-const WHATS_NEW = "Taskwell can connect to Claude now, so an assistant such as Duet can find, add, reschedule, and complete your tasks when you ask. It cannot delete anything, and it cannot see your Notes, settings, or calendar sign-ins. Also, a Taskwell left open now picks up tasks changed on another device when you come back to it.";
+const WHATS_NEW = "Taskwell can connect to Claude now, so an assistant such as Duet can find, add, reschedule, and complete your tasks when you ask. It cannot delete anything, and it cannot see your Notes, settings, or calendar sign-ins. Also, a Taskwell left open now picks up tasks changed on another device when you come back to it. And overdue tasks now move to today with their due date, keeping a note of when they were first due.";
 
 const DEFAULT_SB_URL = 'https://vblmnfjbtoeeytmzgbaf.supabase.co';
 const DEFAULT_SB_KEY = 'sb_publishable_s9VIKwo6dnfrcpM-5KjEMg_NEPGzhFU';
@@ -2357,6 +2361,7 @@ create table if not exists public.tasks (
   reminder_emailed_at timestamptz,
   reminder_gcal_id text,
   due_date date,
+  original_due_date date,
   week_assigned date,
   notes text,
   repeat_freq text,
@@ -2427,6 +2432,35 @@ create policy "user_settings: own row" on public.user_settings for all
   using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "authenticated users can read the allowlist" on public.allowed_emails
   for select using (auth.role() = 'authenticated');
+
+-- Moves unfinished tasks whose day has passed to p_today, in one step, and
+-- keeps the date each was first due. Runs as the caller, so it only ever
+-- reaches that person's own tasks. The date check is there for a device whose
+-- clock is badly wrong, which could otherwise move every task.
+create or replace function public.roll_over_tasks(p_today date)
+returns table (id uuid, due_date date, week_assigned date, original_due_date date)
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if p_today is null or p_today not between current_date - 1 and current_date + 1 then
+    raise exception 'That date is not today. Check the clock on this device.';
+  end if;
+  return query
+  update public.tasks t set
+    original_due_date = case when t.due_date < p_today
+      then coalesce(t.original_due_date, t.due_date) else t.original_due_date end,
+    due_date = case when t.due_date < p_today
+      then greatest(p_today, t.week_assigned) else t.due_date end,
+    week_assigned = greatest(p_today, t.week_assigned)
+  where t.user_id = auth.uid() and t.completed is not true
+    and (t.due_date < p_today or t.week_assigned < p_today)
+  returning t.id, t.due_date, t.week_assigned, t.original_due_date;
+end;
+$$;
+revoke execute on function public.roll_over_tasks(date) from public, anon;
+grant execute on function public.roll_over_tasks(date) to authenticated;
 
 -- Server-side enforcement of the allow-list (so it can't be bypassed by
 -- calling the API directly, only via the app's own checks).
@@ -6607,6 +6641,14 @@ function makeTaskRow(task, opts) {
     else if (diff === 0) { badge.classList.add('today'); badge.textContent = 'Today'; }
     else if (diff === 1) { badge.classList.add('soon'); badge.textContent = 'Tomorrow'; }
     else { badge.classList.add('soon'); badge.textContent = fmtDisplay(task.due_date); }
+    if (task.original_due_date && !done) {
+      // One label, not two: a second one pushes the buttons off a phone screen.
+      const [y, m, d] = task.original_due_date.split('-');
+      const year = +y === today.getFullYear() ? '' : `/${y.slice(2)}`;
+      badge.textContent += ` · was ${+m}/${+d}${year}`;
+      badge.classList.add('rolled');
+      badge.title = `Originally due ${fmtDisplay(task.original_due_date)}`;
+    }
     row.appendChild(badge);
   }
 
@@ -6695,8 +6737,41 @@ async function addTask(listId) {
   } catch(e) { showToast('Error adding task'); }
 }
 
+// Moves unfinished tasks whose day has passed to today. The due date moves too,
+// and the date the task was first due is kept in original_due_date, so it can
+// still be seen without the task being stuck as overdue.
 async function rolloverPastTasks() {
   const today = dateKey(new Date());
+  const past = d => !!d && d < today;
+  const stale = tasks.filter(t => !t.completed && (past(t.due_date) || past(t.week_assigned)));
+  if (!stale.length) return;
+  let moved;
+  try {
+    // The server does the whole batch at once and works from its own dates, so
+    // two devices opening together cannot overwrite the original date.
+    moved = await api('POST', 'rpc/roll_over_tasks', { p_today: today });
+  } catch (e) {
+    if (/PGRST202/.test(e?.message || '')) return rolloverWithoutOriginals(today);
+    console.error('Rollover failed:', e);
+    showToast('Couldn\u2019t move past tasks to today. Taskwell will try again next time you open it.', true);
+    return;
+  }
+  let count = 0;
+  (Array.isArray(moved) ? moved : []).forEach(row => {
+    const t = tasks.find(x => x.id === row.id);
+    if (!t) return;
+    // Only the dates: anything else on the task may have been edited meanwhile.
+    t.due_date = row.due_date; t.week_assigned = row.week_assigned; t.original_due_date = row.original_due_date;
+    count++;
+  });
+  if (!count) return;
+  rerenderAll();
+  showToast(`${count} task${count > 1 ? 's' : ''} rolled over to today`);
+}
+
+// For a self-hosted backend that has not run supabase/rollover.sql: with nowhere
+// to keep the original date, the due date is left alone and only the day moves.
+async function rolloverWithoutOriginals(today) {
   const stale = tasks.filter(t => !t.completed && t.week_assigned && t.week_assigned < today);
   if (!stale.length) return;
   const snap = snapshotData();
@@ -6710,6 +6785,15 @@ async function rolloverPastTasks() {
     () => api('PATCH', `tasks?id=in.(${ids.join(',')})`, { week_assigned: today }),
     'moving those tasks to today');
   if (ok) showToast(`${stale.length} task${stale.length > 1 ? 's' : ''} rolled over to today`);
+}
+
+// Choosing a new date by hand makes it the real due date, so the note about the
+// old one goes. Returns the extra field to save, and nothing at all when there
+// is no note, so a backend without the column never hears about it.
+function dropOriginalDueDate(t) {
+  if (!t.original_due_date) return {};
+  t.original_due_date = null;
+  return { original_due_date: null };
 }
 
 // Taskwell gets left open for days at a time — it's an installed app, not a tab
@@ -6751,7 +6835,8 @@ function nextRepeatDate(dateStr, freq) {
 }
 
 async function createNextRepeatOccurrence(t) {
-  const basis = t.due_date || dateKey(new Date());
+  // A repeat follows its own schedule, not the day it was rolled over to.
+  const basis = t.original_due_date || t.due_date || dateKey(new Date());
   const nextDate = nextRepeatDate(basis, t.repeat_freq);
   try {
     const [nt] = await api('POST', 'tasks', {
@@ -7344,7 +7429,8 @@ function openTaskDetail(id) {
   const lst = lists.find(l => l.id === t.list_id);
   const repeatLabel = t.repeat_freq ? `Repeats ${t.repeat_freq}` : null;
   const reminderText = t.reminder_minutes != null ? ('\u{1F514} ' + (reminderLabel(t.reminder_minutes) || 'Reminder set')) : null;
-  const meta = [t.priority ? '⚑ Priority' : null, reminderText, lst?.name, t.due_date ? fmtDisplay(t.due_date) : null, repeatLabel].filter(Boolean).join(' · ');
+  const meta = [t.priority ? '⚑ Priority' : null, reminderText, lst?.name, t.due_date ? fmtDisplay(t.due_date) : null,
+    t.original_due_date ? `Originally due ${fmtDisplay(t.original_due_date)}` : null, repeatLabel].filter(Boolean).join(' · ');
   document.getElementById('taskDetailMeta').textContent = meta;
   const notesEl = document.getElementById('taskDetailNotes');
   if (t.notes) {
@@ -7393,6 +7479,10 @@ function openEditTaskModal(id) {
   editingTaskId = id;
   document.getElementById('editTaskTitle').value = t.title;
   document.getElementById('editTaskDate').value = fmtForInput(t.due_date);
+  const original = document.getElementById('editTaskOriginal');
+  original.hidden = !t.original_due_date;
+  original.textContent = t.original_due_date
+    ? `Originally due ${fmtDisplay(t.original_due_date)}. Choosing a new date replaces this.` : '';
   document.getElementById('editTaskStart').value = t.start_time || '';
   document.getElementById('editTaskEnd').value = t.end_time || '';
   document.getElementById('editTaskRepeat').value = t.repeat_freq || '';
@@ -7427,6 +7517,7 @@ async function confirmEditTask() {
   // make ALL task edits fail for anyone whose database doesn't have the column
   // yet — including edits that have nothing to do with priority.
   const patch = { title, due_date, week_assigned: due_date, notes, repeat_freq, start_time, end_time };
+  if (prevDue !== due_date) Object.assign(patch, dropOriginalDueDate(t));
   if (!!t.priority !== priority) { t.priority = priority; patch.priority = priority; }
   const remindRaw = document.getElementById('editTaskRemind').value;
   const remindMinutes = remindRaw === '' ? null : Number(remindRaw);
@@ -9348,10 +9439,11 @@ async function dropTaskOnDay(taskId, key) {
   const t = tasks.find(t => t.id === taskId);
   if (!t) return;
   const snap = snapshotData();
+  const extra = t.due_date !== key ? dropOriginalDueDate(t) : {};
   t.week_assigned = key; t.due_date = key;
   rerenderAll(); renderMiniCal();
   const ok = await saveOrRollback(snap,
-    () => api('PATCH', `tasks?id=eq.${taskId}`, { week_assigned: key, due_date: key }), 'that task');
+    () => api('PATCH', `tasks?id=eq.${taskId}`, { week_assigned: key, due_date: key, ...extra }), 'that task');
   if (ok) showToast('Task assigned');
   else renderMiniCal();
 }
